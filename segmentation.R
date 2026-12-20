@@ -14,11 +14,13 @@ set.seed(123)  # reproducible clusters
 # ------------------------------------------------------------
 # 1. Load and explore
 # ------------------------------------------------------------
-raw <- read_excel("data/Purchasing_data.xlsx")
+if (exists("survey_fixture", inherits=FALSE)) {
+  raw <- survey_fixture
+} else {
+  raw <- read_excel(Sys.getenv("SURVEY_FILE", "data/Purchasing_data.xlsx"))
+}
 
-glimpse(raw)
-summary(raw)
-colSums(is.na(raw))
+stopifnot(nrow(raw) > 1)
 
 # Row 1 holds the survey question text, not a response
 clean <- raw[-1, ]
@@ -129,10 +131,10 @@ scaled <- work_cc %>%
   select(-resp_id) %>%   # IDs never go into k-means
   scale()
 
-fviz_nbclust(scaled, kmeans, method = "wss") +
+elbow_plot <- fviz_nbclust(scaled, kmeans, method = "wss") +
   labs(title = "Elbow method (WSS)")
 
-fviz_nbclust(scaled, kmeans, method = "silhouette") +
+silhouette_plot <- fviz_nbclust(scaled, kmeans, method = "silhouette") +
   labs(title = "Silhouette method")
 
 # ------------------------------------------------------------
@@ -140,6 +142,7 @@ fviz_nbclust(scaled, kmeans, method = "silhouette") +
 # ------------------------------------------------------------
 k <- 3  # chosen from elbow + silhouette
 
+set.seed(123)
 kmeans_result <- kmeans(scaled, centers = k, nstart = 25)
 
 work_clustered <- work_cc %>%
@@ -149,7 +152,8 @@ table(work_clustered$cluster)
 
 # Cluster quality
 sil <- silhouette(kmeans_result$cluster, dist(scaled))
-mean(sil[, 3])
+silhouette_score <- mean(sil[, 3])
+print(silhouette_score)
 
 # ------------------------------------------------------------
 # 7. Profiling
@@ -175,14 +179,15 @@ overall_means <- work_clustered %>% summarise(across(all_of(seg_vars), mean))
 segment_index <- work_clustered %>%
   group_by(cluster) %>%
   summarise(across(all_of(seg_vars), mean), .groups = "drop") %>%
-  mutate(across(all_of(seg_vars), ~ .x / overall_means[[cur_column()]] * 100))
+  mutate(across(all_of(seg_vars), ~ if (abs(overall_means[[cur_column()]]) < 1e-8 || cur_column() == "usage_change") NA_real_ else .x / overall_means[[cur_column()]] * 100))
 segment_index
 
 # Top 3 differentiators per segment
 top_traits <- segment_index %>%
   pivot_longer(all_of(seg_vars), names_to = "feature", values_to = "index") %>%
   group_by(cluster) %>%
-  slice_max(index, n = 3) %>%
+  filter(is.finite(index)) %>%
+  slice_max(index, n = 3, with_ties = FALSE) %>%
   ungroup()
 top_traits
 
@@ -192,7 +197,7 @@ segment_size <- work_clustered %>%
   mutate(share_pct = round(n / sum(n) * 100, 1))
 segment_size
 
-# Do segments differ significantly? (one-way ANOVA per feature)
+# Descriptive only. These features were used to construct the groups.
 anova_results <- map_dfr(seg_vars, function(v) {
   fit <- aov(as.formula(paste(v, "~ cluster")), data = work_clustered)
   tibble(feature = v, p_value = summary(fit)[[1]][["Pr(>F)"]][1])
@@ -202,7 +207,7 @@ anova_results
 # ------------------------------------------------------------
 # 8. Visualisation
 # ------------------------------------------------------------
-ggplot(segment_size, aes(cluster, share_pct)) +
+size_plot <- ggplot(segment_size, aes(cluster, share_pct)) +
   geom_col() +
   geom_text(aes(label = paste0(share_pct, "%")), vjust = -0.4) +
   labs(title = "Segment size (share of respondents)", x = "Cluster", y = "Share (%)") +
@@ -215,7 +220,7 @@ profile_long <- work_clustered %>%
   group_by(cluster, feature) %>%
   summarise(mean_z = mean(z), .groups = "drop")
 
-ggplot(profile_long, aes(feature, mean_z, fill = cluster)) +
+profile_plot <- ggplot(profile_long, aes(feature, mean_z, fill = cluster)) +
   geom_col(position = "dodge") +
   coord_flip() +
   labs(title = "Behaviour profile by segment (standardised means)", x = "", y = "Mean z-score") +
@@ -224,7 +229,7 @@ ggplot(profile_long, aes(feature, mean_z, fill = cluster)) +
 pca <- prcomp(scaled)
 data_pca <- as.data.frame(pca$x[, 1:2]) %>% mutate(cluster = work_clustered$cluster)
 
-ggplot(data_pca, aes(PC1, PC2, color = cluster)) +
+pca_plot <- ggplot(data_pca, aes(PC1, PC2, color = cluster)) +
   geom_point(alpha = 0.7) +
   labs(title = "K-means clusters (PCA projection)") +
   theme_minimal()
@@ -232,7 +237,22 @@ ggplot(data_pca, aes(PC1, PC2, color = cluster)) +
 # ------------------------------------------------------------
 # 9. Export
 # ------------------------------------------------------------
-dir.create("output", showWarnings = FALSE)
-write_csv(work_clustered, "output/respondents_clustered.csv")
-write_csv(cluster_summary, "output/cluster_summary.csv")
-write_csv(final_data, "output/full_data_with_clusters.csv")
+out <- Sys.getenv("SURVEY_OUTPUT", "output")
+dir.create(out, showWarnings = FALSE, recursive = TRUE)
+write_csv(cluster_summary, file.path(out,"cluster_summary.csv"))
+write_csv(segment_size, file.path(out,"segment_size.csv"))
+write_csv(profile_long, file.path(out,"feature_profiles.csv"))
+write_csv(top_traits, file.path(out,"top_traits.csv"))
+plots <- list(elbow=elbow_plot, silhouette=silhouette_plot, size=size_plot,
+              profile=profile_plot, pca=pca_plot)
+for (name in names(plots)) {
+  ggsave(file.path(out,paste0(name,".png")), plot=plots[[name]],
+         width=8, height=5, dpi=130, bg="white")
+}
+# Individual assignments stay in memory by default.
+if (identical(Sys.getenv("EXPORT_RESPONDENTS"), "yes")) {
+  write_csv(work_clustered, file.path(out,"respondents_clustered.csv"))
+  write_csv(final_data, file.path(out,"full_data_with_clusters.csv"))
+}
+stopifnot(nrow(cluster_summary)==k, sum(cluster_summary$n)==nrow(work_cc),
+          !"resp_id" %in% colnames(scaled), is.finite(silhouette_score))
